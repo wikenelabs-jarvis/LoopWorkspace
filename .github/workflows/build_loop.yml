@@ -2,21 +2,296 @@ name: 4. Build Loop
 run-name: Build Loop (${{ github.ref_name }})
 on:
   workflow_dispatch:
+  issues:
+    types: [opened]
   schedule:
     # Check for updates every Sunday
     #   Later logic builds if there are updates or if it is the 2nd Sunday of the month
     - cron: "33 7 * * 0" # Sunday at UTC 7:33
 
+# Only authorized issue orders share this queue. Ordinary public issues cannot
+# displace an approved build, and the pre-cutover route is unchanged.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'issues' && github.repository == 'wikenelabs-jarvis/LoopWorkspace' && vars.LOOP_CHAT_BUILDS_ENABLED == 'true' && github.event.sender.login == 'wikenelabs-jarvis' && github.event.sender.id == 346490130 && github.event.issue.user.login == 'wikenelabs-jarvis' && github.event.issue.user.id == 346490130 && startsWith(github.event.issue.title, 'Loop: bygg nå ') && 'loop-chat-testflight' || format('loop-run-{0}', github.run_id) }}
+  queue: max
+  cancel-in-progress: false
+
 env:
-  GH_PAT: ${{ secrets.GH_PAT }}
   UPSTREAM_REPO: LoopKit/LoopWorkspace
   UPSTREAM_BRANCH: ${{ github.ref_name }} # branch on upstream repository to sync from (replace with specific branch name if needed)
   TARGET_BRANCH: ${{ github.ref_name }} # target branch on fork to be kept in sync
   FASTLANE_SKIP_UPDATE_CHECK: true
 
 jobs:
+  chat_order:
+    name: Verify and reserve approved Loop SHA
+    if: >-
+      github.event_name == 'issues' &&
+      github.repository == 'wikenelabs-jarvis/LoopWorkspace' &&
+      vars.LOOP_CHAT_BUILDS_ENABLED == 'true' &&
+      github.event.sender.login == 'wikenelabs-jarvis' &&
+      github.event.sender.id == 346490130 &&
+      github.event.issue.user.login == 'wikenelabs-jarvis' &&
+      github.event.issue.user.id == 346490130 &&
+      startsWith(github.event.issue.title, 'Loop: bygg nå ') &&
+      github.run_attempt == 1 &&
+      vars.ENABLE_NUKE_CERTS != 'true' &&
+      vars.FORCE_NUKE_CERTS != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      sha: ${{ steps.reserve.outputs.sha }}
+    steps:
+      - name: Verify stable release, reconcile prior run, and reserve order once
+        id: reserve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          REPO = "/repos/wikenelabs-jarvis/LoopWorkspace"
+          UPSTREAM = "/repos/LoopKit/LoopWorkspace"
+          WORKFLOW_PATH = ".github/workflows/build_loop.yml"
+          TAG_PREFIX = "loop-chat-order-v2/"
+          UPLOAD = "Fastlane upload to TestFlight"
+          BEFORE_UPLOAD = {
+              "Select Xcode version", "Checkout Repo for building",
+              "Verify checked-out SHA for chat orders", "Customize Loop",
+              "Patch Match Tables", "Install Project Dependencies",
+              "Sync clock", "Fastlane Build & Archive",
+          }
+
+          def api(path, data=None):
+              headers = {"Accept": "application/vnd.github+json"}
+              if path.startswith(REPO + "/"):
+                  headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
+              payload = None
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+                  payload = json.dumps(data).encode()
+              request = urllib.request.Request(os.environ["GITHUB_API_URL"] + path,
+                                               headers=headers, data=payload)
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  return json.load(response)
+
+          def fail(message):
+              raise SystemExit(message + " No build started.")
+
+          def utc_date(value):
+              try:
+                  date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                  return date.astimezone(timezone.utc) if date.tzinfo else None
+              except (AttributeError, ValueError):
+                  return None
+
+          def ref_exists(tag):
+              try:
+                  api(REPO + "/git/ref/tags/" + tag)
+                  return True
+              except urllib.error.HTTPError as error:
+                  if error.code == 404:
+                      return False
+                  raise
+
+          def records(sha=None):
+              prefix = "refs/tags/" + TAG_PREFIX + (sha + "/" if sha else "")
+              for ref in api(REPO + "/git/matching-refs/" + prefix.removeprefix("refs/").rstrip("/")):
+                  if not ref["ref"].startswith(prefix):
+                      continue
+                  if ref["object"]["type"] != "tag":
+                      fail("Unexpected order record. Reconcile it before continuing.")
+                  metadata = api(REPO + "/git/tags/" + ref["object"]["sha"])
+                  try:
+                      info = json.loads(metadata["message"])
+                      target = metadata["object"]
+                      expected_tag = TAG_PREFIX + info["sha"] + "/" + (
+                          "initial" if info["previous_run_id"] is None else "after-" + str(info["previous_run_id"]))
+                      if (info["schema"] != 2 or not re.fullmatch(r"[0-9a-f]{40}", info["sha"])
+                              or type(info["run_id"]) is not int or info["run_id"] < 1
+                              or target["type"] != "commit" or target["sha"] != info["sha"]
+                              or metadata["tag"] != expected_tag or ref["ref"] != "refs/tags/" + expected_tag
+                              or utc_date(info["requested_at"]) is None):
+                          raise ValueError("inconsistent order record")
+                  except (KeyError, ValueError, TypeError):
+                      fail("Invalid order record. Reconcile it before continuing.")
+                  yield info
+
+          def previous_outcome(run_id):
+              # Inspect the original attempt; a manual rerun must not replace evidence.
+              attempt = REPO + f"/actions/runs/{run_id}/attempts/1"
+              run = api(attempt)
+              if (run.get("id") != run_id or run.get("event") != "issues"
+                      or run.get("path", "").split("@", 1)[0] != WORKFLOW_PATH
+                      or run.get("status") != "completed"):
+                  return "unknown", None
+              page = api(attempt + "/jobs?per_page=100")
+              jobs = page["jobs"]
+              if page["total_count"] != len(jobs):
+                  return "unknown", None
+              builds = [job for job in jobs if job["name"] == "Build"]
+              if len(builds) > 1:
+                  return "unknown", None
+              if builds:
+                  build = builds[0]
+                  steps = build.get("steps") or []
+                  uploads = [step for step in steps if step["name"] == UPLOAD]
+                  if len(uploads) > 1:
+                      return "unknown", None
+                  if uploads:
+                      upload = uploads[0]
+                      if upload.get("status") == "completed" and upload.get("conclusion") == "success":
+                          finished = utc_date(upload.get("completed_at"))
+                          return ("uploaded", finished) if finished else ("unknown", None)
+                      if upload.get("status") != "completed" or upload.get("conclusion") != "skipped":
+                          # Failure, cancellation, or missing result during an upload can
+                          # occur after Apple accepts it. Never infer that retry is safe.
+                          return "unknown", None
+                  if (uploads and run.get("conclusion") == "failure" and build.get("status") == "completed"
+                          and build.get("conclusion") == "failure"
+                          and any(step["name"] in BEFORE_UPLOAD and step.get("conclusion") == "failure"
+                                  and step["number"] < uploads[0]["number"]
+                                  for step in steps)):
+                      return "failed-before-upload", None
+              if (run.get("conclusion") == "failure"
+                      and (not builds or builds[0].get("conclusion") == "skipped")
+                      and any((job["name"] == "Check certificates" or job["name"].startswith("Check certificates /"))
+                              and job.get("status") == "completed" and job.get("conclusion") == "failure"
+                              for job in jobs)):
+                  return "failed-before-upload", None
+              return "unknown", None
+
+          def registered_order(orders, run_id, version):
+              matching = [record for record in orders if record["run_id"] == run_id]
+              if len(matching) != 1 or matching[0]["version"] != version:
+                  fail("Previous run is not a registered order for this exact release and SHA.")
+              return matching[0]
+
+          def renewal_baseline(orders, order, version):
+              # Walk retry predecessors, so every retry of a renewal keeps the original
+              # upload baseline, even when the renewal has already been retried.
+              visited = set()
+              while order["kind"] == "retry":
+                  run_id = order["run_id"]
+                  if run_id in visited:
+                      fail("Cyclic retry history. Reconcile the existing orders.")
+                  visited.add(run_id)
+                  order = registered_order(orders, order["previous_run_id"], version)
+              if order["kind"] == "initial":
+                  return None
+              if order["kind"] != "renew":
+                  fail("Unknown order kind. Reconcile the existing orders.")
+              return registered_order(orders, order["previous_run_id"], version)["run_id"]
+
+          def authorize_renewal(baseline_run_id, now):
+              outcome, uploaded_at = previous_outcome(baseline_run_id)
+              if outcome == "unknown":
+                  fail(f"Upload status is unknown. Reconcile existing run {baseline_run_id} and TestFlight first.")
+              if outcome != "uploaded" or now < uploaded_at + timedelta(days=80):
+                  fail("Renewal requires a confirmed TestFlight upload at least 80 days ago.")
+              # Any later upload, or still-unclear order, makes this baseline unsafe.
+              for record in records():
+                  if record["run_id"] == baseline_run_id or utc_date(record["requested_at"]) <= uploaded_at:
+                      continue
+                  later_outcome, _ = previous_outcome(record["run_id"])
+                  if later_outcome != "failed-before-upload":
+                      fail(f"Later run {record['run_id']} supersedes or makes the renewal baseline uncertain.")
+
+          def authorize_followup(mode, sha, version, previous_run_id, now):
+              orders = list(records(sha))
+              previous = registered_order(orders, previous_run_id, version)
+              if mode == "renew":
+                  authorize_renewal(previous_run_id, now)
+                  return
+              outcome, _ = previous_outcome(previous_run_id)
+              if outcome == "unknown":
+                  fail(f"Upload status is unknown. Reconcile existing run {previous_run_id} and TestFlight first.")
+              if outcome != "failed-before-upload":
+                  fail("Retry requires a confirmed failure before upload; this run does not qualify.")
+              baseline_run_id = renewal_baseline(orders, previous, version)
+              if baseline_run_id is not None:
+                  authorize_renewal(baseline_run_id, now)
+
+          def create_claim(tag, record):
+              obj = api(REPO + "/git/tags", {
+                  "tag": tag, "message": json.dumps(record, sort_keys=True),
+                  "object": record["sha"], "type": "commit",
+                  "tagger": {"name": "github-actions[bot]",
+                             "email": "41898282+github-actions[bot]@users.noreply.github.com",
+                             "date": record["requested_at"]},
+              })
+              tag_object = obj["sha"]
+              try:
+                  created = api(REPO + "/git/refs", {"ref": "refs/tags/" + tag, "sha": tag_object})
+              except urllib.error.HTTPError as error:
+                  if error.code in (409, 422) and ref_exists(tag):
+                      return False
+                  fail("Could not safely reserve this order.")
+              if created.get("ref") != "refs/tags/" + tag or created.get("object", {}).get("sha") != tag_object:
+                  fail("GitHub did not confirm the order reservation.")
+              return True
+
+          def main():
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+                  issue = json.load(f)["issue"]
+              match = re.fullmatch(
+                  r"Loop: bygg nå (v[0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{40})(?: (retry|renew) ([1-9][0-9]{0,19}))?",
+                  issue["title"])
+              if not match:
+                  fail("Invalid order title. Expected: Loop: bygg nå vX.Y.Z <SHA> [retry|renew <run ID>].")
+              version, sha, mode, previous = match.groups()
+              mode = mode or "initial"
+              previous_run_id = int(previous) if previous else None
+              tag = TAG_PREFIX + sha + "/" + ("initial" if previous_run_id is None else f"after-{previous_run_id}")
+              if ref_exists(tag):
+                  print("Duplicate order: this release and predecessor are already reserved. No build started.")
+                  return
+              release = api(UPSTREAM + "/releases/tags/" + version)
+              if (release.get("tag_name") != version or release.get("draft") is not False
+                      or release.get("prerelease") is not False):
+                  fail("The requested version is not an official stable Loop release.")
+              if api(UPSTREAM + "/commits/" + version).get("sha") != sha:
+                  fail("The approved SHA does not match the official release tag.")
+              if api(REPO + "/commits/" + sha).get("sha") != sha:
+                  fail("The approved SHA is unavailable in LoopWorkspace.")
+              now = datetime.now(timezone.utc)
+              if previous_run_id is not None:
+                  authorize_followup(mode, sha, version, previous_run_id, now)
+              workflow = REPO + "/actions/workflows/build_loop.yml/runs"
+              for status in ("queued", "in_progress", "pending", "requested", "waiting"):
+                  runs = api(workflow + "?status=" + status + "&per_page=100")
+                  if runs["total_count"] > len(runs["workflow_runs"]) or any(
+                          run["event"] != "issues" for run in runs["workflow_runs"]):
+                      fail("A legacy build may still be queued or running.")
+              record = {"schema": 2, "sha": sha, "version": version, "kind": mode,
+                        "previous_run_id": previous_run_id, "run_id": int(os.environ["GITHUB_RUN_ID"]),
+                        "issue_number": issue["number"], "requested_at": now.isoformat()}
+              if not create_claim(tag, record):
+                  print("Duplicate order: another run reserved it first. No build started.")
+                  return
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"sha={sha}\n")
+              print(f"Accepted {mode} order for stable release {version} at {sha}.")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
   # use a single runner for these sequential steps
   check_status:
+    if: >-
+      vars.LOOP_CHAT_BUILDS_ENABLED != 'true' &&
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+    env:
+      GH_PAT: ${{ secrets.GH_PAT }}
     runs-on: ubuntu-26.04
     name: Check status to decide whether to build
     permissions:
@@ -177,27 +452,38 @@ jobs:
   # creates new certs if the repository variable ENABLE_NUKE_CERTS == 'true'
   # only run if a build is planned
   check_certs:
-      needs: [check_status]
-      name: Check certificates
-      uses: ./.github/workflows/create_certs.yml
-      secrets: inherit
-      if: |
-        github.event_name == 'workflow_dispatch' ||
-          (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-          (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+    needs: [check_status, chat_order]
+    name: Check certificates
+    uses: ./.github/workflows/create_certs.yml
+    secrets: inherit
+    if: >-
+      always() && !cancelled() &&
+      ((github.event_name == 'issues' && github.run_attempt == 1 &&
+          needs.chat_order.result == 'success' && needs.chat_order.outputs.sha != '') ||
+       (vars.LOOP_CHAT_BUILDS_ENABLED != 'true' && needs.check_status.result == 'success' &&
+          (github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'schedule' &&
+            ((vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
+             (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true'))))))
 
   # Builds Loop
   build:
     name: Build
-    needs: [check_certs, check_status]
+    needs: [check_certs, check_status, chat_order]
     runs-on: xcode-27
     permissions:
       contents: write
-    if:
-      | # builds with manual start; if scheduled: once a month or when new commits are found
-      github.event_name == 'workflow_dispatch' ||
-        (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-        (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+    env:
+      GH_PAT: ${{ secrets.GH_PAT }}
+    if: >-
+      always() && !cancelled() && needs.check_certs.result == 'success' &&
+      ((github.event_name == 'issues' && github.run_attempt == 1 &&
+          needs.chat_order.result == 'success' && needs.chat_order.outputs.sha != '') ||
+       (vars.LOOP_CHAT_BUILDS_ENABLED != 'true' && needs.check_status.result == 'success' &&
+          (github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'schedule' &&
+            ((vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
+             (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true'))))))
     steps:
       - name: Select Xcode version
         run: "sudo xcode-select --switch /Applications/Xcode_27.1.app/Contents/Developer"
@@ -207,7 +493,15 @@ jobs:
         with:
           token: ${{ secrets.GH_PAT }}
           submodules: recursive
-          ref: ${{ env.TARGET_BRANCH }}
+          ref: ${{ needs.chat_order.outputs.sha || env.TARGET_BRANCH }}
+
+      - name: Verify checked-out SHA for chat orders
+        if: github.event_name == 'issues'
+        env:
+          APPROVED_SHA: ${{ needs.chat_order.outputs.sha }}
+        run: |
+          test -n "$APPROVED_SHA"
+          test "$(git rev-parse HEAD)" = "$APPROVED_SHA"
 
       # Customize Loop: Download and apply patches
       - name: Customize Loop
