@@ -6,7 +6,7 @@
 | --- | --- |
 | Godkjent kode som ble bygget | Loop v3.14.13, `b6b0f0b74099b9000b398c6f5dff173f714f8f96` |
 | Siste bekreftede opplasting | 14. november 2026 kl. 18:56:32 norsk tid (17:56:32 UTC) |
-| 80-dagersfrist | 2. februar 2027 kl. 18:56:32 norsk tid |
+| 80-dagersfrist | 2. februar 2027 kl. 18:56:32 norsk tid (første planlagte natt: 3. februar kl. 03.15) |
 | Kilde | [Bygg #3, direkte jobblogg](https://github.com/wikenelabs-jarvis/LoopWorkspace/actions/runs/43622435273/job/132531435395) |
 
 GitHub-loggen viser både faktisk utsjekket commit og vellykket opplasting. [Bygg #4](https://github.com/wikenelabs-jarvis/LoopWorkspace/actions/runs/46884006539) ble avbrutt før bygg og flytter ikke fristen. Ved byttet kontrolleres historikken på nytt. Hvis Railway har lastet opp noe nyere, må grunnlaget oppdateres før aktivering. Første fornyelse validerer den importerte referansen på nytt. Etterpå regnes 80 dager fra sist verifiserte opplastingssteg, ikke byggstart eller dato for byttet.
@@ -15,7 +15,7 @@ GitHub-loggen viser både faktisk utsjekket commit og vellykket opplasting. [Byg
 
 - **Bygg kommende natt:** Dot binder svaret til vist versjon, full commit-ID og nærmeste godkjente vindu, 02.00 inkludert til 05.00 ekskludert i `Europe/Oslo`. Et engangstidsur sendes for kl. 03.15 i vinduet, også ved overgang til sommer-/vintertid. Hvis det allerede er natt og det er for sent å trygt starte det avtalte vinduet, avklar datoen med eieren. Dot skal ikke skyve en uteblitt kjøring til neste natt uten ny godkjenning.
 - Bestilling (bare etter godkjenning): `Loop: bygg nå vX.Y.Z <SHA> night <lokal dato YYYY-MM-DD>`. GitHub sjekker dato og vindu ved mottak og på nytt umiddelbart før Fastlane starter, også etter kø. «Bygg nå» og nattbestilling deler førstegangsreservasjon for samme SHA.
-- **80-dagersfornyelse:** Etter avtalt bytte oppretter Dot én bestilling ved forfall: `Loop: bygg nå vX.Y.Z <samme SHA> renew <run-ID med bekreftet opplasting>`. Før første fornyelse er ID-en 43622435273, forutsatt at den fortsatt er siste bekreftede opplasting. Etter en bekreftet ny opplasting beregnes neste engangsfrist; en nyere opplasting eller uavklart kjøring sperrer gammel bestilling. Nytt forsøk etter bekreftet feil krever fortsatt ny godkjenning.
+- **80-dagersfornyelse:** Etter avtalt bytte blir fornyelsen aktuell ved 80-dagersfristen. Dot foreslås å legge bestillingen til kl. 03.15 i første mulige nattvindu fra 02.00 til før 05.00: `Loop: bygg nå vX.Y.Z <samme SHA> renew <run-ID med bekreftet opplasting> night <lokal dato YYYY-MM-DD>`. Både bestillingen og selve Fastlane-starten må være innenfor det daterte nattvinduet. Et nytt forsøk på en fornyelse krever også et nytt godkjent nattvindu, med `retry <run-ID> night <dato>`. Før første fornyelse er ID-en 43622435273, forutsatt at den fortsatt er siste bekreftede opplasting. Etter en bekreftet ny opplasting beregnes neste engangsfrist; en nyere opplasting eller uavklart kjøring sperrer gammel bestilling. Nytt forsøk etter bekreftet feil krever fortsatt ny godkjenning.
 - Hvis opprettelsen av en sak gir uklart svar, se etter den eksisterende saken, reservasjonen og GitHub-kjøringen først. Ikke post en ny sak for å «prøve igjen». Meld opplasting først etter vellykket `Fastlane upload to TestFlight`, og legg ved direkte jobblogg. Ved ukjent status, sjekk kjøringen og TestFlight før du gjør noe mer. Ingen installasjon fra Dot.
 
 Denne PR-en legger til GitHub-kontrollene og dokumenterer hvordan tidsurene skal settes opp. Den registrerer ingen tidsur eller bestillinger nå.
@@ -29,3 +29,5 @@ Denne PR-en legger til GitHub-kontrollene og dokumenterer hvordan tidsurene skal
 5. Ved tilbakerulling: stopp først Dot-planleggingen og slå av `LOOP_CHAT_CUTOVER_VERIFIED`. Avklar alle ordinære GitHub-kjøringer og opplastinger. Slå deretter av chatmodus før du eventuelt gjenopptar Railway. Ingen parallell drift i noen retning.
 
 Lokalt: `python3 -m unittest discover -s tests`. Testene bruker simulerte GitHub-svar; ingen deploy, bygg eller TestFlight-opplasting.
+
+En avsluttet søndagskjøring flytter eller sperrer ikke fristen når GitHub bekrefter at selve `Build`-jobben ble hoppet over. Nyere opplasting eller uavklart kjøring sperrer fortsatt.

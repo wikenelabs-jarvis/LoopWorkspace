@@ -113,7 +113,8 @@ class NightAndCutover(unittest.TestCase):
                 self.assertTrue(any(("status=" + status + "&") in path for path in checked))
                 self.assertFalse(output.exists())
 
-    def legacy_api(self, newer_run=False, upload_conclusion="success", cancelled_steps=None):
+    def legacy_api(self, newer_run=False, upload_conclusion="success", cancelled_steps=None,
+                   sunday_attempts=None, sunday_status="completed"):
         seed = self.seed
         def fake(path, data=None):
             if f"/runs/{seed['run_id']}/attempts/1/jobs" in path:
@@ -129,11 +130,18 @@ class NightAndCutover(unittest.TestCase):
                 return {"total_count":2,"jobs":[
                     {"name":"Build","conclusion":"cancelled","steps":cancelled_steps},
                     {"name":"Check certificates / Validate / Fastlane","conclusion":"cancelled"}]}
+            if "/runs/1001/attempts/" in path:
+                attempt = int(path.split("/attempts/")[1].split("/")[0])
+                jobs = sunday_attempts[attempt - 1]
+                return {"total_count":len(jobs),"jobs":jobs}
             if "/workflows/build_loop.yml/runs?" in path:
                 runs = [{"id":seed["reviewed_cancelled_run_id"],"event":"workflow_dispatch",
-                         "status":"completed","conclusion":"cancelled"}]
+                         "status":"completed","conclusion":"cancelled","run_attempt":1}]
                 if newer_run:
                     runs.append({"id":999,"event":"workflow_dispatch","status":"completed","conclusion":"success"})
+                if sunday_attempts is not None:
+                    runs.append({"id":1001,"event":"schedule","status":sunday_status,
+                                 "conclusion":"cancelled","run_attempt":len(sunday_attempts)})
                 return {"total_count":len(runs),"workflow_runs":runs}
             if "/git/matching-refs/" in path:
                 return []
@@ -144,7 +152,7 @@ class NightAndCutover(unittest.TestCase):
         self.legacy_api()
         s = self.seed
         self.gate["authorize_followup"]("renew", s["sha"], s["version"], s["run_id"],
-                                       self.finished + timedelta(days=80))
+                                       timestamp("2027-02-03T02:15:00Z"), "2027-02-03")
 
     def test_legacy_renewal_not_early(self):
         self.legacy_api()
@@ -164,6 +172,46 @@ class NightAndCutover(unittest.TestCase):
     def test_cancelled_legacy_run_with_build_steps_is_not_ignored(self):
         self.legacy_api(cancelled_steps=[{"name":"Checkout Repo for building"}])
         self.assertEqual(self.gate["historic_outcome"](), ("unknown", None))
+
+    def test_renewal_does_not_start_at_daytime_eligibility(self):
+        self.legacy_api()
+        s = self.seed
+        with self.assertRaisesRegex(SystemExit, "dated Oslo night window"):
+            self.gate["authorize_followup"]("renew", s["sha"], s["version"], s["run_id"],
+                self.finished + timedelta(days=80), "2027-02-02")
+
+    def test_renewal_requires_an_explicit_night_and_stops_at_0500(self):
+        self.legacy_api()
+        s = self.seed
+        for now, night in (("2027-02-03T02:15:00Z", None), ("2027-02-03T04:00:00Z", "2027-02-03")):
+            with self.subTest(now=now, night=night):
+                with self.assertRaisesRegex(SystemExit, "dated Oslo night window"):
+                    self.gate["authorize_followup"]("renew", s["sha"], s["version"], s["run_id"],
+                                                   timestamp(now), night)
+
+    def test_skipped_sunday_allows_renewal_in_the_next_night(self):
+        self.legacy_api(sunday_attempts=[[{"name":"Build","status":"completed","conclusion":"skipped"}]])
+        s = self.seed
+        self.gate["authorize_followup"]("renew", s["sha"], s["version"], s["run_id"],
+                                       timestamp("2027-02-03T02:15:00Z"), "2027-02-03")
+
+    def test_sunday_without_build_confirmation_still_blocks(self):
+        self.legacy_api(sunday_attempts=[[]])
+        self.assertEqual(self.gate["historic_outcome"](), ("unknown", None))
+
+    def test_sunday_not_yet_completed_still_blocks(self):
+        self.legacy_api(sunday_attempts=[[{"name":"Build","status":"completed","conclusion":"skipped"}]],
+                        sunday_status="in_progress")
+        self.assertEqual(self.gate["historic_outcome"](), ("unknown", None))
+
+    def test_sunday_rerun_cannot_hide_newer_upload(self):
+        successful = {"name":"Build","status":"completed","conclusion":"success","steps":[
+            {"name": self.gate["UPLOAD"], "conclusion":"success"}]}
+        skipped = {"name":"Build","status":"completed","conclusion":"skipped"}
+        for attempts in ([[successful],[skipped]], [[skipped],[successful]]):
+            with self.subTest(attempts=attempts):
+                self.legacy_api(sunday_attempts=attempts)
+                self.assertEqual(self.gate["historic_outcome"](), ("unknown", None))
 
     def test_import_cannot_authorize_a_different_commit(self):
         self.legacy_api()

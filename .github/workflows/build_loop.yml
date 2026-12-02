@@ -142,6 +142,26 @@ jobs:
               local = now.astimezone(OSLO)
               return local.date().isoformat() == date and 2 <= local.hour < 5
 
+          def confirmed_skipped_sunday(run):
+              if run.get("event") != "schedule" or run.get("status") != "completed":
+                  return False
+              attempts = run.get("run_attempt")
+              if type(attempts) is not int or not 1 <= attempts <= 50:
+                  return False
+              # No later attempt may be unclear, and a later skipped attempt must not
+              # hide an upload on an earlier attempt.
+              for attempt in range(1, attempts + 1):
+                  jobs = api(REPO + f"/actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100")
+                  if jobs["total_count"] != len(jobs["jobs"]):
+                      return False
+                  builds = [job for job in jobs["jobs"] if job["name"] == "Build"]
+                  if (len(builds) != 1 or builds[0].get("status") != "completed"
+                          or builds[0].get("conclusion") != "skipped"
+                          or any(step.get("conclusion") != "skipped" for step in (builds[0].get("steps") or [])
+                                 if step["name"] == UPLOAD)):
+                      return False
+              return True
+
           def historic_outcome():
               expected = LEGACY_UPLOAD
               attempt = REPO + f"/actions/runs/{expected['run_id']}/attempts/1"
@@ -173,8 +193,11 @@ jobs:
               for other in newer["workflow_runs"]:
                   if other["event"] == "issues" or other["id"] == expected["run_id"]:
                       continue
+                  if confirmed_skipped_sunday(other):
+                      continue
                   if (other["id"] != expected["reviewed_cancelled_run_id"]
-                          or other.get("status") != "completed" or other.get("conclusion") != "cancelled"):
+                          or other.get("status") != "completed" or other.get("conclusion") != "cancelled"
+                          or other.get("run_attempt") != 1):
                       # The import is bound to reviewed legacy history; never renew from
                       # an old baseline if anything new happened before the cutover.
                       return "unknown", None
@@ -258,13 +281,15 @@ jobs:
                   return order["previous_run_id"]
               return registered_order(orders, order["previous_run_id"], version)["run_id"]
 
-          def authorize_renewal(baseline_run_id, now):
+          def authorize_renewal(baseline_run_id, now, night):
               outcome, uploaded_at = (historic_outcome() if baseline_run_id == LEGACY_UPLOAD["run_id"]
                                       else previous_outcome(baseline_run_id))
               if outcome == "unknown":
                   fail(f"Upload status is unknown. Reconcile existing run {baseline_run_id} and TestFlight first.")
               if outcome != "uploaded" or now < uploaded_at + timedelta(days=80):
                   fail("Renewal requires a confirmed TestFlight upload at least 80 days ago.")
+              if not night or not night_open(night, now):
+                  fail("Renewal requires the dated Oslo night window from 02:00 through 04:59.")
               # Any later upload, or still-unclear order, makes this baseline unsafe.
               for record in records():
                   if record["run_id"] == baseline_run_id or utc_date(record["requested_at"]) <= uploaded_at:
@@ -273,14 +298,14 @@ jobs:
                   if later_outcome != "failed-before-upload":
                       fail(f"Later run {record['run_id']} supersedes or makes the renewal baseline uncertain.")
 
-          def authorize_followup(mode, sha, version, previous_run_id, now):
+          def authorize_followup(mode, sha, version, previous_run_id, now, night=None):
               if mode == "renew" and valid_historic_order(previous_run_id, sha, version):
-                  authorize_renewal(previous_run_id, now)
+                  authorize_renewal(previous_run_id, now, night)
                   return
               orders = list(records(sha))
               previous = registered_order(orders, previous_run_id, version)
               if mode == "renew":
-                  authorize_renewal(previous_run_id, now)
+                  authorize_renewal(previous_run_id, now, night)
                   return
               outcome, _ = previous_outcome(previous_run_id)
               if outcome == "unknown":
@@ -289,7 +314,7 @@ jobs:
                   fail("Retry requires a confirmed failure before upload; this run does not qualify.")
               baseline_run_id = renewal_baseline(orders, previous, version)
               if baseline_run_id is not None:
-                  authorize_renewal(baseline_run_id, now)
+                  authorize_renewal(baseline_run_id, now, night)
 
           def create_claim(tag, record):
               obj = api(REPO + "/git/tags", {
@@ -314,11 +339,12 @@ jobs:
               with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
                   issue = json.load(f)["issue"]
               match = re.fullmatch(
-                  r"Loop: bygg nå (v[0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{40})(?: (retry|renew) ([1-9][0-9]{0,19})| night ([0-9]{4}-[0-9]{2}-[0-9]{2}))?",
+                  r"Loop: bygg nå (v[0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{40})(?: (retry|renew) ([1-9][0-9]{0,19})(?: night ([0-9]{4}-[0-9]{2}-[0-9]{2}))?| night ([0-9]{4}-[0-9]{2}-[0-9]{2}))?",
                   issue["title"])
               if not match:
-                  fail("Invalid order title. Expected: Loop: bygg nå vX.Y.Z <SHA> [retry|renew <run ID>].")
-              version, sha, mode, previous, night = match.groups()
+                  fail("Invalid order title. Use a full SHA, a predecessor for retry or renew, and an Oslo date for night orders.")
+              version, sha, mode, previous, followup_night, first_night = match.groups()
+              night = followup_night or first_night
               now = datetime.now(timezone.utc)
               if night and not night_open(night, now):
                   fail("The approved night window is closed; no automatic rollover.")
@@ -337,7 +363,7 @@ jobs:
               if api(REPO + "/commits/" + sha).get("sha") != sha:
                   fail("The approved SHA is unavailable in LoopWorkspace.")
               if previous_run_id is not None:
-                  authorize_followup(mode, sha, version, previous_run_id, now)
+                  authorize_followup(mode, sha, version, previous_run_id, now, night)
               workflow = REPO + "/actions/workflows/build_loop.yml/runs"
               for status in ("queued", "in_progress", "pending", "requested", "waiting"):
                   runs = api(workflow + "?status=" + status + "&per_page=100")
