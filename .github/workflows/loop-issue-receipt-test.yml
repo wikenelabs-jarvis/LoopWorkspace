@@ -1,0 +1,19 @@
+name: Loop issue receipt test
+
+on:
+  issues:
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  acknowledge:
+    if: >-
+      github.repository == 'wikenelabs-jarvis/LoopWorkspace' &&
+      github.event.sender.login == 'wikenelabs-jarvis' &&
+      github.event.issue.user.login == 'wikenelabs-jarvis' &&
+      github.event.issue.title == 'Loop: testbestilling'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Acknowledge test order
+        run: printf '%s\n' 'Bestilling mottatt'
