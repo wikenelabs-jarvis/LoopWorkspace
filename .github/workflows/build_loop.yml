@@ -2,21 +2,135 @@ name: 4. Build Loop
 run-name: Build Loop (${{ github.ref_name }})
 on:
   workflow_dispatch:
+  issues:
+    types: [opened]
   schedule:
     # Check for updates every Sunday
     #   Later logic builds if there are updates or if it is the 2nd Sunday of the month
     - cron: "33 7 * * 0" # Sunday at UTC 7:33
 
+# Only authorized issue orders share this queue. Ordinary public issues cannot
+# displace an approved build, and the pre-cutover route is unchanged.
+concurrency:
+  group: >-
+    ${{ github.event_name == 'issues' && github.repository == 'wikenelabs-jarvis/LoopWorkspace' && vars.LOOP_CHAT_BUILDS_ENABLED == 'true' && github.event.sender.login == 'wikenelabs-jarvis' && github.event.sender.id == 346490130 && github.event.issue.user.login == 'wikenelabs-jarvis' && github.event.issue.user.id == 346490130 && startsWith(github.event.issue.title, 'Loop: bygg nå ') && 'loop-chat-testflight' || format('loop-run-{0}', github.run_id) }}
+  queue: max
+  cancel-in-progress: false
+
 env:
-  GH_PAT: ${{ secrets.GH_PAT }}
   UPSTREAM_REPO: LoopKit/LoopWorkspace
   UPSTREAM_BRANCH: ${{ github.ref_name }} # branch on upstream repository to sync from (replace with specific branch name if needed)
   TARGET_BRANCH: ${{ github.ref_name }} # target branch on fork to be kept in sync
   FASTLANE_SKIP_UPDATE_CHECK: true
 
 jobs:
+  chat_order:
+    name: Verify and reserve approved Loop SHA
+    if: >-
+      github.event_name == 'issues' &&
+      github.repository == 'wikenelabs-jarvis/LoopWorkspace' &&
+      vars.LOOP_CHAT_BUILDS_ENABLED == 'true' &&
+      github.event.sender.login == 'wikenelabs-jarvis' &&
+      github.event.sender.id == 346490130 &&
+      github.event.issue.user.login == 'wikenelabs-jarvis' &&
+      github.event.issue.user.id == 346490130 &&
+      startsWith(github.event.issue.title, 'Loop: bygg nå ') &&
+      github.run_attempt == 1 &&
+      vars.ENABLE_NUKE_CERTS != 'true' &&
+      vars.FORCE_NUKE_CERTS != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      sha: ${{ steps.reserve.outputs.sha }}
+    steps:
+      - name: Verify official stable release and claim its SHA once
+        id: reserve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+
+          def api(path, data=None):
+              headers = {
+                  "Accept": "application/vnd.github+json",
+              }
+              if path.startswith("/repos/wikenelabs-jarvis/LoopWorkspace/"):
+                  headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
+              payload = None
+              if data is not None:
+                  headers["Content-Type"] = "application/json"
+                  payload = json.dumps(data).encode()
+              request = urllib.request.Request(os.environ["GITHUB_API_URL"] + path,
+                                               headers=headers, data=payload)
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  return json.load(response)
+
+          def main():
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+                  event = json.load(f)
+              title = event["issue"]["title"]
+              match = re.fullmatch(r"Loop: bygg nå (v[0-9]+\.[0-9]+\.[0-9]+) ([0-9a-f]{40})", title)
+              if not match:
+                  raise SystemExit("Invalid order title. Expected: Loop: bygg nå vX.Y.Z <40-character SHA>")
+              release_tag, sha = match.groups()
+              upstream = "/repos/LoopKit/LoopWorkspace"
+              release = api(upstream + "/releases/tags/" + release_tag)
+              if (release.get("tag_name") != release_tag or release.get("draft") is not False
+                      or release.get("prerelease") is not False):
+                  raise SystemExit("The requested version is not an official stable Loop release.")
+              if api(upstream + "/commits/" + release_tag).get("sha") != sha:
+                  raise SystemExit("The approved SHA does not match the official release tag.")
+              repo = "/repos/wikenelabs-jarvis/LoopWorkspace"
+              if api(repo + "/commits/" + sha).get("sha") != sha:
+                  raise SystemExit("The approved SHA is unavailable in LoopWorkspace.")
+              # Blocks cutover while an older legacy run could still build. Authorized
+              # chat runs are serialized separately by GitHub Actions.
+              workflow = repo + "/actions/workflows/build_loop.yml/runs"
+              for status in ("queued", "in_progress", "pending", "requested", "waiting"):
+                  runs = api(workflow + "?status=" + status + "&per_page=100")
+                  if runs["total_count"] > len(runs["workflow_runs"]) or any(
+                          run["event"] != "issues" for run in runs["workflow_runs"]):
+                      raise SystemExit("A legacy build may still be queued or running. No build started.")
+
+              # An atomic, durable claim: only the first POST for a SHA can succeed.
+              # Deliberately not removed even if a later job fails or is canceled.
+              claim = "tags/loop-chat-claim/" + sha
+              try:
+                  created = api(repo + "/git/refs", {"ref": "refs/" + claim, "sha": sha})
+              except urllib.error.HTTPError as error:
+                  if error.code in (409, 422):
+                      try:
+                          existing = api(repo + "/git/ref/" + claim)
+                      except urllib.error.HTTPError:
+                          raise SystemExit("Could not safely reserve this SHA. No build started.") from None
+                      if existing.get("ref") == "refs/" + claim and existing.get("object", {}).get("sha") == sha:
+                          print("Duplicate: this approved SHA was already reserved. No build started.")
+                          return
+                  raise SystemExit("Could not safely reserve this SHA. No build started.") from None
+              if created.get("ref") != "refs/" + claim or created.get("object", {}).get("sha") != sha:
+                  raise SystemExit("GitHub did not confirm the reservation. No build started.")
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+                  out.write(f"sha={sha}\n")
+              print(f"Accepted stable release {release_tag} at {sha}.")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
   # use a single runner for these sequential steps
   check_status:
+    if: >-
+      vars.LOOP_CHAT_BUILDS_ENABLED != 'true' &&
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+    env:
+      GH_PAT: ${{ secrets.GH_PAT }}
     runs-on: ubuntu-26.04
     name: Check status to decide whether to build
     permissions:
@@ -177,27 +291,38 @@ jobs:
   # creates new certs if the repository variable ENABLE_NUKE_CERTS == 'true'
   # only run if a build is planned
   check_certs:
-      needs: [check_status]
-      name: Check certificates
-      uses: ./.github/workflows/create_certs.yml
-      secrets: inherit
-      if: |
-        github.event_name == 'workflow_dispatch' ||
-          (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-          (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+    needs: [check_status, chat_order]
+    name: Check certificates
+    uses: ./.github/workflows/create_certs.yml
+    secrets: inherit
+    if: >-
+      always() && !cancelled() &&
+      ((github.event_name == 'issues' && github.run_attempt == 1 &&
+          needs.chat_order.result == 'success' && needs.chat_order.outputs.sha != '') ||
+       (vars.LOOP_CHAT_BUILDS_ENABLED != 'true' && needs.check_status.result == 'success' &&
+          (github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'schedule' &&
+            ((vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
+             (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true'))))))
 
   # Builds Loop
   build:
     name: Build
-    needs: [check_certs, check_status]
+    needs: [check_certs, check_status, chat_order]
     runs-on: xcode-27
     permissions:
       contents: write
-    if:
-      | # builds with manual start; if scheduled: once a month or when new commits are found
-      github.event_name == 'workflow_dispatch' ||
-        (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
-        (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
+    env:
+      GH_PAT: ${{ secrets.GH_PAT }}
+    if: >-
+      always() && !cancelled() && needs.check_certs.result == 'success' &&
+      ((github.event_name == 'issues' && github.run_attempt == 1 &&
+          needs.chat_order.result == 'success' && needs.chat_order.outputs.sha != '') ||
+       (vars.LOOP_CHAT_BUILDS_ENABLED != 'true' && needs.check_status.result == 'success' &&
+          (github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'schedule' &&
+            ((vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
+             (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true'))))))
     steps:
       - name: Select Xcode version
         run: "sudo xcode-select --switch /Applications/Xcode_27.1.app/Contents/Developer"
@@ -207,7 +332,15 @@ jobs:
         with:
           token: ${{ secrets.GH_PAT }}
           submodules: recursive
-          ref: ${{ env.TARGET_BRANCH }}
+          ref: ${{ needs.chat_order.outputs.sha || env.TARGET_BRANCH }}
+
+      - name: Verify checked-out SHA for chat orders
+        if: github.event_name == 'issues'
+        env:
+          APPROVED_SHA: ${{ needs.chat_order.outputs.sha }}
+        run: |
+          test -n "$APPROVED_SHA"
+          test "$(git rev-parse HEAD)" = "$APPROVED_SHA"
 
       # Customize Loop: Download and apply patches
       - name: Customize Loop
