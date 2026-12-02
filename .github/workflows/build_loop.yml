@@ -66,8 +66,8 @@ jobs:
           BEFORE_UPLOAD = {
               "Select Xcode version", "Checkout Repo for building",
               "Verify checked-out SHA for chat orders", "Customize Loop",
-              "Patch Fastlane Match to not print tables", "Install Project Dependencies",
-              "Sync the GitHub runner clock", "Fastlane Build & Archive",
+              "Patch Match Tables", "Install Project Dependencies",
+              "Sync clock", "Fastlane Build & Archive",
           }
 
           def api(path, data=None):
@@ -155,10 +155,10 @@ jobs:
                           # Failure, cancellation, or missing result during an upload can
                           # occur after Apple accepts it. Never infer that retry is safe.
                           return "unknown", None
-                  if (run.get("conclusion") == "failure" and build.get("status") == "completed"
+                  if (uploads and run.get("conclusion") == "failure" and build.get("status") == "completed"
                           and build.get("conclusion") == "failure"
                           and any(step["name"] in BEFORE_UPLOAD and step.get("conclusion") == "failure"
-                                  and (not uploads or step["number"] < uploads[0]["number"])
+                                  and step["number"] < uploads[0]["number"]
                                   for step in steps)):
                       return "failed-before-upload", None
               if (run.get("conclusion") == "failure"
@@ -169,27 +169,56 @@ jobs:
                   return "failed-before-upload", None
               return "unknown", None
 
-          def authorize_followup(mode, sha, version, previous_run_id, now):
-              matching = [record for record in records(sha) if record["run_id"] == previous_run_id]
+          def registered_order(orders, run_id, version):
+              matching = [record for record in orders if record["run_id"] == run_id]
               if len(matching) != 1 or matching[0]["version"] != version:
                   fail("Previous run is not a registered order for this exact release and SHA.")
-              outcome, uploaded_at = previous_outcome(previous_run_id)
+              return matching[0]
+
+          def renewal_baseline(orders, order, version):
+              # Walk retry predecessors, so every retry of a renewal keeps the original
+              # upload baseline, even when the renewal has already been retried.
+              visited = set()
+              while order["kind"] == "retry":
+                  run_id = order["run_id"]
+                  if run_id in visited:
+                      fail("Cyclic retry history. Reconcile the existing orders.")
+                  visited.add(run_id)
+                  order = registered_order(orders, order["previous_run_id"], version)
+              if order["kind"] == "initial":
+                  return None
+              if order["kind"] != "renew":
+                  fail("Unknown order kind. Reconcile the existing orders.")
+              return registered_order(orders, order["previous_run_id"], version)["run_id"]
+
+          def authorize_renewal(baseline_run_id, now):
+              outcome, uploaded_at = previous_outcome(baseline_run_id)
               if outcome == "unknown":
-                  fail(f"Upload status is unknown. Reconcile existing run {previous_run_id} and TestFlight first.")
-              if mode == "retry":
-                  if outcome != "failed-before-upload":
-                      fail("Retry requires a confirmed failure before upload; this run does not qualify.")
-                  return
+                  fail(f"Upload status is unknown. Reconcile existing run {baseline_run_id} and TestFlight first.")
               if outcome != "uploaded" or now < uploaded_at + timedelta(days=80):
                   fail("Renewal requires a confirmed TestFlight upload at least 80 days ago.")
-              # A later order for any version can supersede the baseline. A known
-              # pre-upload failure is harmless; an upload or unresolved outcome is not.
+              # Any later upload, or still-unclear order, makes this baseline unsafe.
               for record in records():
-                  if record["run_id"] == previous_run_id or utc_date(record["requested_at"]) <= uploaded_at:
+                  if record["run_id"] == baseline_run_id or utc_date(record["requested_at"]) <= uploaded_at:
                       continue
                   later_outcome, _ = previous_outcome(record["run_id"])
                   if later_outcome != "failed-before-upload":
                       fail(f"Later run {record['run_id']} supersedes or makes the renewal baseline uncertain.")
+
+          def authorize_followup(mode, sha, version, previous_run_id, now):
+              orders = list(records(sha))
+              previous = registered_order(orders, previous_run_id, version)
+              if mode == "renew":
+                  authorize_renewal(previous_run_id, now)
+                  return
+              outcome, _ = previous_outcome(previous_run_id)
+              if outcome == "unknown":
+                  fail(f"Upload status is unknown. Reconcile existing run {previous_run_id} and TestFlight first.")
+              if outcome != "failed-before-upload":
+                  fail("Retry requires a confirmed failure before upload; this run does not qualify.")
+              baseline_run_id = renewal_baseline(orders, previous, version)
+              if baseline_run_id is not None:
+                  authorize_renewal(baseline_run_id, now)
 
           def create_claim(tag, record):
               obj = api(REPO + "/git/tags", {
