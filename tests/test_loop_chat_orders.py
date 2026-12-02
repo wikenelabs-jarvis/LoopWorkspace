@@ -13,7 +13,7 @@ workflow = path.read_text(encoding="utf-8")
 source = textwrap.dedent(workflow.split("          python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0])
 ns = {"__name__":"test"}
 exec(compile(source,"gate.py","exec"),ns)
-now=RealDate(2027,2,2,18,0,0,tzinfo=timezone.utc)
+now=RealDate(2027,2,3,2,15,0,tzinfo=timezone.utc)
 class FakeDate(RealDate):
     @classmethod
     def now(cls, tz=None):
@@ -93,7 +93,7 @@ class Tests(unittest.TestCase):
                 self.assertFalse(posts)
             else: ns["main"]()
             if outcome=="accepted":
-                with open(d+"/out") as f: self.assertEqual(f.read(),"sha="+sha+"\n")
+                with open(d+"/out") as f: self.assertEqual(f.read(),"sha="+sha+"\n"+("night="+tail.rsplit(" ",1)[1]+"\n" if " night " in tail else ""))
                 self.assertEqual(len(posts),1)
             else: self.assertFalse(os.path.exists(d+"/out"))
             if expected_check is not None:
@@ -113,16 +113,21 @@ class Tests(unittest.TestCase):
     def test_failed_cert(self): self.flow(" retry 345",claims=[record()],previous_jobs=[{"name":"Check certificates / Validate","status":"completed","conclusion":"failure"}],expected_check=id1)
     def test_retry_successful_upload_rejected(self): self.flow(" retry 345","blocked",claims=[record()],previous_jobs=[build([step("success",good_time.isoformat())])],detail="confirmed failure")
     def test_renew_exact_deadline(self):
-        posts=self.flow(" renew 345",claims=[record()],previous_jobs=[build([step("success",good_time.isoformat())])],expected_check=id1)
+        posts=self.flow(" renew 345 night 2027-02-03",claims=[record()],previous_jobs=[build([step("success",good_time.isoformat())])],expected_check=id1)
         self.assertTrue(posts[0]["ref"].endswith(sha+"/after-345"))
-    def test_renew_one_second_early(self): self.flow(" renew 345","blocked",claims=[record()],previous_jobs=[build([step("success",(good_time+timedelta(seconds=1)).isoformat())])],detail="80 days")
-    def test_renew_unknown_upload(self): self.flow(" renew 345","blocked",claims=[record()],previous_jobs=[build([step("success")])],expected_check=id1,detail="unknown")
+    def test_renew_one_second_early(self): self.flow(" renew 345 night 2027-02-03","blocked",claims=[record()],previous_jobs=[build([step("success",(good_time+timedelta(seconds=1)).isoformat())])],detail="80 days")
+    def test_renew_unknown_upload(self): self.flow(" renew 345 night 2027-02-03","blocked",claims=[record()],previous_jobs=[build([step("success")])],expected_check=id1,detail="unknown")
     def test_renew_newer_upload(self):
         d=good_time+timedelta(days=1)
-        self.flow(" renew 345","blocked",claims=[record(),record(other,id2,d)],previous_jobs=[build([step("success",good_time.isoformat())])],later_jobs=[build([step("success",d.isoformat())])],expected_check=id2,detail="supersedes")
+        self.flow(" renew 345 night 2027-02-03","blocked",claims=[record(),record(other,id2,d)],previous_jobs=[build([step("success",good_time.isoformat())])],later_jobs=[build([step("success",d.isoformat())])],expected_check=id2,detail="supersedes")
     def test_renew_later_run_unknown(self):
-        self.flow(" renew 345","blocked",claims=[record(),record(other,id2,good_time+timedelta(days=1))],previous_jobs=[build([step("success",good_time.isoformat())])],later_status="queued",expected_check=id2,detail="uncertain")
+        self.flow(" renew 345 night 2027-02-03","blocked",claims=[record(),record(other,id2,good_time+timedelta(days=1))],previous_jobs=[build([step("success",good_time.isoformat())])],later_status="queued",expected_check=id2,detail="uncertain")
     def test_missing_prior_order(self): self.flow(" retry 345","blocked",claims=[record(other)],detail="not a registered order")
+    def test_confirmed_preupload_failure_can_retry_in_newly_approved_night(self):
+        self.flow(" retry 345 night 2027-02-03", claims=[record()],
+                  previous_jobs=[build([failure("Fastlane Build & Archive"), step("skipped")])],
+                  expected_check=id1)
+
     def test_active_legacy(self): self.flow(outcome="blocked",legacy=True,detail="legacy build")
     def test_allowlist_matches_the_real_workflow_step_names(self):
         block = workflow.split("  build:\n", 1)[1].split("      - name: " + upload, 1)[0]
@@ -159,28 +164,28 @@ class Tests(unittest.TestCase):
 
     def test_retry_renewal_when_baseline_is_still_current(self):
         history, attempts, _ = self.renewal_retry_fixture()
-        self.flow(" retry 346", claims=history, expected_check=(id1, id2), attempts=attempts)
+        self.flow(" retry 346 night 2027-02-03", claims=history, expected_check=(id1, id2), attempts=attempts)
 
     def test_retry_renewal_blocks_a_newer_upload(self):
         history, attempts, d = self.renewal_retry_fixture()
         newer = d + timedelta(hours=1)
         history.append(record(other, 348, newer))
         attempts[348] = ("completed", "success", [build([step("success", newer.isoformat())], "success")])
-        self.flow(" retry 346", "blocked", claims=history, attempts=attempts,
+        self.flow(" retry 346 night 2027-02-03", "blocked", claims=history, attempts=attempts,
                   expected_check=(id1, id2, 348), detail="supersedes")
 
     def test_retry_renewal_blocks_an_unresolved_newer_order(self):
         history, attempts, d = self.renewal_retry_fixture()
         history.append(record(other, 348, d + timedelta(hours=1)))
         attempts[348] = ("completed", "failure", [build([step("failure")])])
-        self.flow(" retry 346", "blocked", claims=history, attempts=attempts,
+        self.flow(" retry 346 night 2027-02-03", "blocked", claims=history, attempts=attempts,
                   expected_check=(id1, id2, 348), detail="uncertain")
 
     def test_retry_of_retry_of_renewal_rechecks_original_baseline(self):
         history, attempts, d = self.renewal_retry_fixture(include_nested=True)
         history.append(record(other, 348, d + timedelta(hours=1)))
         attempts[348] = ("in_progress", None, [])
-        self.flow(" retry 347", "blocked", claims=history, attempts=attempts,
+        self.flow(" retry 347 night 2027-02-03", "blocked", claims=history, attempts=attempts,
                   expected_check=(id1, 347, 348), detail="uncertain")
 
 if __name__=="__main__": unittest.main(verbosity=2)
